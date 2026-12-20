@@ -131,13 +131,31 @@ interface GeminiUserTier {
   userDefinedCloudaicompanionProject?: boolean
 }
 
+/**
+ * One tier the account cannot use, with Google's reason (subset). A Google
+ * Workspace account (including school/edu accounts) is reported here as
+ * `DASHER_USER` against the free tier; `VALIDATION_REQUIRED` carries a link
+ * the user must open to verify the account.
+ */
+export interface GeminiIneligibleTier {
+  reasonCode?: string
+  reasonMessage?: string
+  tierId?: string
+  tierName?: string
+  validationUrl?: string
+}
+
 /** loadCodeAssist response shape (subset). */
 interface LoadCodeAssistResponse {
   currentTier?: GeminiUserTier | null
   allowedTiers?: GeminiUserTier[] | null
+  ineligibleTiers?: GeminiIneligibleTier[] | null
   cloudaicompanionProject?: string | null
   paidTier?: GeminiUserTier | null
 }
+
+/** The free tier: its project is server-managed and must never be sent. */
+const FREE_TIER_ID = 'free-tier'
 
 /** onboardUser long-running operation shape (subset). */
 interface GeminiOperation {
@@ -165,6 +183,56 @@ export class GeminiProjectRequiredError extends Error {
     )
     this.name = 'GeminiProjectRequiredError'
   }
+}
+
+/** Hint appended to ineligibility reasons: what a Workspace/Cloud account does instead. */
+export const GEMINI_PROJECT_HINT = 'If this is a Google Workspace (including school or work) or Google Cloud account, '
+  + 'set GOOGLE_CLOUD_PROJECT to a Google Cloud project id that has the Gemini for Google Cloud API enabled, '
+  + 'then log in again'
+
+/**
+ * Thrown when Code Assist reports why the account cannot use a tier (for
+ * example a Workspace account on the free tier) and no project was supplied
+ * to fall back on. Carries Google's own reasons so the Settings page shows
+ * them instead of a generic message.
+ */
+export class GeminiIneligibleError extends Error {
+  constructor(readonly ineligibleTiers: readonly GeminiIneligibleTier[], options?: ErrorOptions) {
+    const reasons = ineligibleTiers
+      .map(tier => {
+        const reason = tier.reasonMessage ?? tier.reasonCode ?? 'not eligible'
+        return tier.validationUrl === undefined ? reason : `${reason} (verify at ${tier.validationUrl})`
+      })
+      .join('; ')
+    super(`this Google account cannot use Gemini Code Assist: ${reasons}. ${GEMINI_PROJECT_HINT}`, options)
+    this.name = 'GeminiIneligibleError'
+  }
+}
+
+/** Thrown when the configured project is a numeric project number, not the project id. */
+export class GeminiNumericProjectError extends Error {
+  constructor(projectId: string) {
+    super(
+      `GOOGLE_CLOUD_PROJECT is "${projectId}", which is a project number; `
+      + 'set it to the project id (for example "my-project-123") instead',
+    )
+    this.name = 'GeminiNumericProjectError'
+  }
+}
+
+/** The no-project failure: Google's ineligibility reasons when it gave any, else the generic one. */
+function projectMissingError(loaded: LoadCodeAssistResponse, tier: string): Error {
+  const ineligible = loaded.ineligibleTiers ?? []
+  return ineligible.length > 0 ? new GeminiIneligibleError(ineligible) : new GeminiProjectRequiredError(tier)
+}
+
+/** The project id the user configured (gemini-cli reads both variables), validated. */
+function configuredProject(): string | undefined {
+  const raw = process.env.GOOGLE_CLOUD_PROJECT || process.env.GOOGLE_CLOUD_PROJECT_ID
+  const projectId = raw === undefined ? undefined : raw.trim()
+  if (projectId === undefined || projectId.length === 0) return undefined
+  if (/^\d+$/.test(projectId)) throw new GeminiNumericProjectError(projectId)
+  return projectId
 }
 
 /** POST one Code Assist method with the bearer token; throws on non-2xx. */
@@ -201,12 +269,13 @@ async function onboardGeminiUser(
   projectId: string | undefined,
   pollMs: number,
 ): Promise<GeminiOperation> {
+  // The free tier's project is server-managed: sending one (even one that
+  // loadCodeAssist reported) gets a Precondition Failed, so it is dropped.
+  const project = tierId === FREE_TIER_ID ? undefined : projectId
   const request = {
     tierId,
-    // Absent for the free tier, whose project is server-provisioned; present
-    // when the user supplied one, which the paid tiers require.
-    ...projectId === undefined ? {} : { cloudaicompanionProject: projectId },
-    metadata: CODE_ASSIST_METADATA,
+    ...project === undefined ? {} : { cloudaicompanionProject: project },
+    metadata: project === undefined ? CODE_ASSIST_METADATA : { ...CODE_ASSIST_METADATA, duetProject: project },
   }
   const deadline = Date.now() + GEMINI_ONBOARD_DEADLINE_MS
   for (let attempt = 0; Date.now() < deadline; attempt++) {
@@ -219,11 +288,14 @@ async function onboardGeminiUser(
 
 /**
  * Resolve the Code Assist project and tier for a fresh login (gemini-cli's
- * setupUser). Onboarding runs on EVERY login, not just the first: for the free
- * tier the managed project is materialized by `onboardUser` and is not present
- * in the `loadCodeAssist` response, so short-circuiting on a known tier leaves
- * the project unresolved. `GOOGLE_CLOUD_PROJECT` overrides throughout, which is
- * how a paid tier supplies the project it requires.
+ * setupUser). When the account already has a tier AND loadCodeAssist names its
+ * project, that project is used as-is, like gemini-cli. Otherwise onboarding
+ * runs: for the free tier the managed project is materialized by
+ * `onboardUser` and may be absent from the `loadCodeAssist` response, so a
+ * known tier alone does not short-circuit. `GOOGLE_CLOUD_PROJECT` (or
+ * `GOOGLE_CLOUD_PROJECT_ID`) overrides throughout, which is how a paid tier or
+ * a Workspace account supplies the project it requires. When no project can
+ * be found, Google's `ineligibleTiers` reasons are surfaced when present.
  * @param accessToken - the just-issued access token.
  * @param pollMs - gap between onboarding polls; injectable for tests.
  * @returns the project id every generate request must carry, plus the tier.
@@ -232,33 +304,52 @@ export async function setupGeminiProject(
   accessToken: string,
   pollMs = GEMINI_ONBOARD_POLL_MS,
 ): Promise<GeminiSetup> {
-  const configured = process.env.GOOGLE_CLOUD_PROJECT
-  let projectId = configured !== undefined && configured.length > 0 ? configured : undefined
+  let projectId = configuredProject()
   const loaded = await codeAssistPost<LoadCodeAssistResponse>(accessToken, 'loadCodeAssist', {
     ...projectId === undefined ? {} : { cloudaicompanionProject: projectId },
-    metadata: CODE_ASSIST_METADATA,
+    metadata: projectId === undefined ? CODE_ASSIST_METADATA : { ...CODE_ASSIST_METADATA, duetProject: projectId },
   })
-  if (projectId === undefined
-    && typeof loaded.cloudaicompanionProject === 'string'
-    && loaded.cloudaicompanionProject.length > 0) {
-    projectId = loaded.cloudaicompanionProject
-  }
-  const tier = loaded.paidTier ?? onboardTier(loaded)
+  const reported = typeof loaded.cloudaicompanionProject === 'string' && loaded.cloudaicompanionProject.length > 0
+    ? loaded.cloudaicompanionProject
+    : undefined
+  if (projectId === undefined) projectId = reported
+  // Onboarding enrolls into the current (or default) tier. The paid tier only
+  // names the plan the session reports: it is not an onboardable tier id.
+  const tier = onboardTier(loaded)
   const tierId = tier.id ?? 'legacy-tier'
-  // Only the tiers that make the user bring a project can fail here; the free
-  // tier gets one provisioned below.
-  if (tier.userDefinedCloudaicompanionProject === true && projectId === undefined) {
-    throw new GeminiProjectRequiredError(tier.name ?? tierId)
+  const plan = loaded.paidTier ?? tier
+  const planId = plan.id ?? tierId
+  const planName = plan.name ?? tier.name
+  const setup = (resolved: string): GeminiSetup => ({
+    projectId: resolved,
+    tier: planId,
+    ...planName === undefined ? {} : { tierName: planName },
+  })
+  const hasTier = loaded.currentTier !== undefined && loaded.currentTier !== null
+  // gemini-cli returns the server's project here, even over a configured one.
+  if (hasTier && reported !== undefined) return setup(reported)
+  const ineligible = loaded.ineligibleTiers ?? []
+  // Only a non-free tier without a project can fail here (the free tier gets
+  // one provisioned below): one that demands a user project, or any non-free
+  // tier on an account Google already listed reasons against.
+  if (projectId === undefined && tierId !== FREE_TIER_ID
+    && (tier.userDefinedCloudaicompanionProject === true || ineligible.length > 0)) {
+    throw projectMissingError(loaded, tier.name ?? tierId)
   }
-  const settled = await onboardGeminiUser(accessToken, tierId, projectId, pollMs)
+  let settled: GeminiOperation
+  try {
+    settled = await onboardGeminiUser(accessToken, tierId, projectId, pollMs)
+  } catch (error: unknown) {
+    // A refused enrollment is opaque on its own; Google's reasons say why.
+    if (projectId === undefined && ineligible.length > 0) {
+      throw new GeminiIneligibleError(ineligible, { cause: error })
+    }
+    throw error
+  }
   const provisioned = settled.response?.cloudaicompanionProject?.id
   const resolved = provisioned !== undefined && provisioned.length > 0 ? provisioned : projectId
-  if (resolved === undefined || resolved.length === 0) throw new GeminiProjectRequiredError(tier.name ?? tierId)
-  return {
-    projectId: resolved,
-    tier: tierId,
-    ...tier.name === undefined ? {} : { tierName: tier.name },
-  }
+  if (resolved === undefined || resolved.length === 0) throw projectMissingError(loaded, tier.name ?? tierId)
+  return setup(resolved)
 }
 
 /** Best-effort account email lookup; login must not fail when this does. */

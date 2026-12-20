@@ -22,6 +22,8 @@ import {
   GEMINI_TOKEN_URL,
   GEMINI_USERINFO_URL,
   GeminiAdapter,
+  GeminiIneligibleError,
+  GeminiNumericProjectError,
   GeminiProjectRequiredError,
   geminiFlow,
   geminiThinks,
@@ -294,6 +296,167 @@ test('setupGeminiProject: GOOGLE_CLOUD_PROJECT supplies the project a paid tier 
   } finally {
     if (previous === undefined) delete process.env.GOOGLE_CLOUD_PROJECT
     else process.env.GOOGLE_CLOUD_PROJECT = previous
+    fake.restore()
+  }
+})
+
+/** Run `body` with the project env vars set as given (undefined clears one), then restore them. */
+async function withProjectEnv(
+  values: { GOOGLE_CLOUD_PROJECT?: string; GOOGLE_CLOUD_PROJECT_ID?: string },
+  body: () => Promise<void>,
+): Promise<void> {
+  const keys = ['GOOGLE_CLOUD_PROJECT', 'GOOGLE_CLOUD_PROJECT_ID'] as const
+  const previous = keys.map(key => process.env[key])
+  for (const key of keys) {
+    const value = values[key]
+    if (value === undefined) delete process.env[key]
+    else process.env[key] = value
+  }
+  try {
+    await body()
+  } finally {
+    keys.forEach((key, index) => {
+      const value = previous[index]
+      if (value === undefined) delete process.env[key]
+      else process.env[key] = value
+    })
+  }
+}
+
+/** What loadCodeAssist answers for a Google Workspace (school/work) account. */
+const WORKSPACE_LOAD_RESPONSE = {
+  currentTier: null,
+  allowedTiers: [{ id: 'standard-tier', name: 'Gemini Code Assist', isDefault: true, userDefinedCloudaicompanionProject: true }],
+  ineligibleTiers: [{
+    reasonCode: 'DASHER_USER',
+    reasonMessage: 'Your current account is not eligible for Gemini Code Assist for individuals because it is a Google Workspace account.',
+    tierId: 'free-tier',
+    tierName: 'Gemini Code Assist for individuals',
+  }],
+}
+
+test('setupGeminiProject: a Workspace account without a project gets Google\'s reason, not a generic error', async () => {
+  const fake = fakeRoutes({ [LOAD_CODE_ASSIST_URL]: WORKSPACE_LOAD_RESPONSE })
+  try {
+    await withProjectEnv({}, async () => {
+      await assert.rejects(
+        setupGeminiProject('gem-at', 1),
+        (error: unknown) => error instanceof GeminiIneligibleError
+          && /Google Workspace account/.test(error.message)
+          && /GOOGLE_CLOUD_PROJECT/.test(error.message)
+          && error.ineligibleTiers[0]?.reasonCode === 'DASHER_USER',
+      )
+    })
+    assert.equal(fake.seen.some(request => request.url === ONBOARD_USER_URL), false)
+  } finally {
+    fake.restore()
+  }
+})
+
+test('setupGeminiProject: a Workspace account with GOOGLE_CLOUD_PROJECT onboards onto its project', async () => {
+  const fake = fakeRoutes({
+    [LOAD_CODE_ASSIST_URL]: WORKSPACE_LOAD_RESPONSE,
+    [ONBOARD_USER_URL]: { done: true, response: { cloudaicompanionProject: { id: 'school-project' } } },
+  })
+  try {
+    await withProjectEnv({ GOOGLE_CLOUD_PROJECT: 'school-project' }, async () => {
+      const setup = await setupGeminiProject('gem-at', 1)
+      assert.equal(setup.projectId, 'school-project')
+      assert.equal(setup.tier, 'standard-tier')
+    })
+    const onboard = fake.seen.find(request => request.url === ONBOARD_USER_URL)
+    const body = JSON.parse(onboard?.body ?? '{}') as { cloudaicompanionProject?: string; metadata?: { duetProject?: string } }
+    assert.equal(body.cloudaicompanionProject, 'school-project')
+    assert.equal(body.metadata?.duetProject, 'school-project', 'gemini-cli also names it as the duet project')
+  } finally {
+    fake.restore()
+  }
+})
+
+test('setupGeminiProject: GOOGLE_CLOUD_PROJECT_ID is read when GOOGLE_CLOUD_PROJECT is unset', async () => {
+  const fake = fakeRoutes({
+    [LOAD_CODE_ASSIST_URL]: WORKSPACE_LOAD_RESPONSE,
+    [ONBOARD_USER_URL]: { done: true, response: {} },
+  })
+  try {
+    await withProjectEnv({ GOOGLE_CLOUD_PROJECT_ID: 'alt-project' }, async () => {
+      const setup = await setupGeminiProject('gem-at', 1)
+      assert.equal(setup.projectId, 'alt-project', 'no provisioned id falls back to the configured project')
+    })
+  } finally {
+    fake.restore()
+  }
+})
+
+test('setupGeminiProject: a numeric project number is rejected before any call', async () => {
+  const fake = fakeRoutes({})
+  try {
+    await withProjectEnv({ GOOGLE_CLOUD_PROJECT: '123456789012' }, async () => {
+      await assert.rejects(setupGeminiProject('gem-at', 1), GeminiNumericProjectError)
+    })
+    assert.equal(fake.seen.length, 0)
+  } finally {
+    fake.restore()
+  }
+})
+
+test('setupGeminiProject: a refused enrollment reports Google\'s ineligibility reasons', async () => {
+  const fake = fakeRoutes({
+    [LOAD_CODE_ASSIST_URL]: {
+      currentTier: null,
+      allowedTiers: [{ id: 'free-tier', isDefault: true }],
+      ineligibleTiers: [{ reasonCode: 'RESTRICTED_AGE', reasonMessage: 'You must be 18 or older.' }],
+    },
+    // onboardUser unrouted: the fake answers 404.
+  })
+  try {
+    await withProjectEnv({}, async () => {
+      await assert.rejects(
+        setupGeminiProject('gem-at', 1),
+        (error: unknown) => error instanceof GeminiIneligibleError && /18 or older/.test(error.message),
+      )
+    })
+  } finally {
+    fake.restore()
+  }
+})
+
+test('setupGeminiProject: an account with a tier and a known project skips onboarding, reporting the paid plan', async () => {
+  const fake = fakeRoutes({
+    [LOAD_CODE_ASSIST_URL]: {
+      currentTier: { id: 'standard-tier', name: 'Standard' },
+      paidTier: { id: 'g1-pro-tier', name: 'Google AI Pro' },
+      cloudaicompanionProject: 'existing-project',
+    },
+  })
+  try {
+    await withProjectEnv({}, async () => {
+      const setup = await setupGeminiProject('gem-at', 1)
+      assert.deepEqual(setup, { projectId: 'existing-project', tier: 'g1-pro-tier', tierName: 'Google AI Pro' })
+    })
+    assert.equal(
+      fake.seen.some(request => request.url === ONBOARD_USER_URL), false,
+      'the paid plan id is never sent to onboardUser as a tier',
+    )
+  } finally {
+    fake.restore()
+  }
+})
+
+test('setupGeminiProject: the free tier never sends a project to onboardUser', async () => {
+  const fake = fakeRoutes({
+    [LOAD_CODE_ASSIST_URL]: { currentTier: null, allowedTiers: [{ id: 'free-tier', isDefault: true }] },
+    [ONBOARD_USER_URL]: { done: true, response: { cloudaicompanionProject: { id: 'managed' } } },
+  })
+  try {
+    await withProjectEnv({ GOOGLE_CLOUD_PROJECT: 'my-project' }, async () => {
+      const setup = await setupGeminiProject('gem-at', 1)
+      assert.equal(setup.projectId, 'managed')
+    })
+    const onboard = fake.seen.find(request => request.url === ONBOARD_USER_URL)
+    const body = JSON.parse(onboard?.body ?? '{}') as Record<string, unknown>
+    assert.equal(body.cloudaicompanionProject, undefined, 'Code Assist answers Precondition Failed otherwise')
+  } finally {
     fake.restore()
   }
 })
